@@ -32,6 +32,10 @@
 namespace PNS
 {
 
+static constexpr int DP_GAP_TOLERANCE = 1000;
+static constexpr int DP_GAP_ROUNDING = 100;
+
+
 MULTI_DRAGGER::MULTI_DRAGGER( ROUTER* aRouter ) : DRAG_ALGO( aRouter )
 {
     m_world = nullptr;
@@ -83,6 +87,9 @@ bool MULTI_DRAGGER::reconstructOriginalDpCoupling( DIFF_PAIR& aOrigDP, PNS::ITEM
                                    aOrigDP.Layer(), &gapConstraint ) )
     {
         gapValue = gapConstraint.m_Value;
+
+        if( gapValue->HasMin() && ( aOrigDP.CP().ArcCount() > 0 || aOrigDP.CN().ArcCount() > 0 ) )
+            gapValue->SetMin( gapValue->Min() - DP_GAP_ROUNDING );
     }
 
     PNS::DIFF_PAIR::COUPLED_SEGMENTS_VEC csv;
@@ -185,6 +192,9 @@ bool MULTI_DRAGGER::reconstructOriginalDpCoupling( DIFF_PAIR& aOrigDP, PNS::ITEM
         int n_start = aOrigDP.CN().Find( longestN.A );
         int n_end = aOrigDP.CN().Find( longestN.B );
 
+        if( p_start < 0 || p_end < 0 || n_start < 0 || n_end < 0 )
+            return false;
+
         SHAPE_LINE_CHAIN shape_p( aOrigDP.CP() );
         SHAPE_LINE_CHAIN shape_n( aOrigDP.CN() );
         shape_p.Replace( p_start, p_end, SHAPE_LINE_CHAIN( { longestP.A, longestP.B } ) );
@@ -282,9 +292,9 @@ bool MULTI_DRAGGER::Start( const VECTOR2I& aP, ITEM_SET& aPrimitives )
                     //leaders.Add( diffPair->PLine().GetLink( leaderIndexP) );
                     l_p.leaderSegIndex = leaderIndexP;
                     l_p.isDraggable = true;
+                    l_p.dpPolarity = true;
                     l_p.mdragIndex = static_cast<int>( m_mdragLines.size() );
                     PNS_DBG( Dbg(), AddShape, l_p.originalLine.CSegment( leaderIndexP ), GREEN, 10000, "leader-p" );
-                    m_mdragLines.push_back( ( l_p ) );
                     MDRAG_LINE l_n;
                     l_n.assembledDiffPair = diffPair;
                     l_n.assembledOrigLine = diffPair->NLine();
@@ -296,9 +306,11 @@ bool MULTI_DRAGGER::Start( const VECTOR2I& aP, ITEM_SET& aPrimitives )
                     }
                     //leaders.Add( diffPair->NLine().GetLink( leaderIndexN ) );
                     l_n.isDraggable = true;
-                    l_n.mdragIndex = static_cast<int>( m_mdragLines.size() );
+                    l_n.mdragIndex = static_cast<int>( m_mdragLines.size() ) + 1;
                     PNS_DBG( Dbg(), AddShape, l_n.originalLine.CSegment( leaderIndexN ), GREEN, 10000, "leader-n" );
 
+                    unroundPair( l_p, l_n );
+                    m_mdragLines.push_back( l_p );
                     m_mdragLines.push_back( ( l_n ) );
                     continue;
                 }
@@ -657,6 +669,9 @@ int MULTI_DRAGGER::findNewLeaderSegment( const MULTI_DRAGGER::MDRAG_LINE& aLine 
         const SEG& curSeg = aLine.draggedLine.CSegment(i);
         const DIRECTION_45 curDir( curSeg );
 
+        if( aLine.draggedLine.CLine().IsArcSegment( i ) )
+            continue;
+
         auto ip = curSeg.IntersectLines( m_guide );
         PNS_DBG(Dbg(), Message, wxString::Format("s %d ip=%d c=%s o=%s", i, ip?1:0, curDir.Format(), origLeaderDir.Format() ));
         if( ip && curSeg.Contains( *ip ) )
@@ -688,7 +703,13 @@ void MULTI_DRAGGER::restoreLeaderSegments( std::vector<MDRAG_LINE>& aCompletedLi
             else
             {
                 int newLeaderIdx = findNewLeaderSegment( l );
-                if( newLeaderIdx >= 0 && newLeaderIdx < l.draggedLine.LinkCount() )
+
+                if( newLeaderIdx >= 0 && l.dpRounding )
+                {
+                    if( SEGMENT* leader = l.draggedLine.FindLinkedSegment( l.draggedLine.CSegment( newLeaderIdx ) ) )
+                        m_leaderSegments.push_back( leader );
+                }
+                else if( newLeaderIdx >= 0 && newLeaderIdx < l.draggedLine.LinkCount() )
                 {
                     m_leaderSegments.push_back(
                         static_cast<PNS::ITEM*>( l.draggedLine.GetLink( newLeaderIdx ) ) );
@@ -697,6 +718,131 @@ void MULTI_DRAGGER::restoreLeaderSegments( std::vector<MDRAG_LINE>& aCompletedLi
         }
     }
 }
+
+void MULTI_DRAGGER::unroundPair( MDRAG_LINE& aLineP, MDRAG_LINE& aLineN ) const
+{
+    SHAPE_LINE_CHAIN p( aLineP.originalLine.CLine() );
+    SHAPE_LINE_CHAIN n( aLineN.originalLine.CLine() );
+    const SEG        leaderP = p.CSegment( aLineP.leaderSegIndex );
+    const SEG        leaderN = n.CSegment( aLineN.leaderSegIndex );
+
+    DP_ROUNDING_PARAMS params;
+    params.m_spacing = leaderP.LineDistance( leaderN.A );
+    params.m_tolerance = DP_GAP_TOLERANCE;
+    params.m_maxInnerRadius = KiROUND( Settings().DiffPairCornerRadiusRatio() * params.m_spacing );
+
+    if( !UnroundDiffPairCorners( p, n, params ) )
+        return;
+
+    auto nearestSegment = []( const SHAPE_LINE_CHAIN& aChain, const SEG& aLeader )
+    {
+        int         best = 0;
+        SEG::ecoord bestDistance = std::numeric_limits<SEG::ecoord>::max();
+
+        for( int i = 0; i < aChain.SegmentCount(); i++ )
+        {
+            SEG::ecoord distance = aChain.CSegment( i ).SquaredDistance( aLeader.Center() );
+
+            if( distance < bestDistance )
+            {
+                best = i;
+                bestDistance = distance;
+            }
+        }
+
+        return best;
+    };
+
+    auto applyTo = [&]( MDRAG_LINE& aLine, const SHAPE_LINE_CHAIN& aShape, const SEG& aLeader )
+    {
+        aLine.originalLine.ClearLinks();
+        aLine.originalLine.SetShape( aShape );
+        aLine.leaderSegIndex = nearestSegment( aShape, aLeader );
+        aLine.dpRounding = params;
+    };
+
+    applyTo( aLineP, p, leaderP );
+    applyTo( aLineN, n, leaderN );
+}
+
+
+bool MULTI_DRAGGER::roundDraggedPairs( std::vector<MDRAG_LINE>& aLines, double aScale ) const
+{
+    bool anyRounded = false;
+
+    for( MDRAG_LINE& lineP : aLines )
+    {
+        if( !lineP.dpRounding || !lineP.dpPolarity )
+            continue;
+
+        for( MDRAG_LINE& lineN : aLines )
+        {
+            if( lineN.dpPolarity || lineN.assembledDiffPair != lineP.assembledDiffPair )
+                continue;
+
+            const SHAPE_LINE_CHAIN& p = lineP.draggedLine.CLine();
+            SHAPE_LINE_CHAIN        n = lineN.draggedLine.CLine();
+
+            if( p.SegmentCount() < 1 || n.SegmentCount() < 1 )
+                break;
+
+            SEG::ecoord sameWay = p.CPoint( 0 ).SquaredDistance( n.CPoint( 0 ) )
+                                  + p.CLastPoint().SquaredDistance( n.CLastPoint() );
+            SEG::ecoord oppositeWay = p.CPoint( 0 ).SquaredDistance( n.CLastPoint() )
+                                      + p.CLastPoint().SquaredDistance( n.CPoint( 0 ) );
+            bool        reversed = oppositeWay < sameWay;
+
+            if( reversed )
+                n = n.Reverse();
+
+            DP_ROUNDING_PARAMS params = *lineP.dpRounding;
+
+            if( aScale != 1.0 )
+            {
+                params.m_maxInnerRadius = KiROUND( params.m_maxInnerRadius * aScale );
+
+                for( DP_CORNER_RADIUS& corner : params.m_cornerRadii )
+                    corner.m_innerRadius *= aScale;
+
+                for( DP_LANE_RADIUS& lane : params.m_laneRadii )
+                    lane.m_radius *= aScale;
+            }
+
+            DP_ROUNDING_RESULT rounded = RoundDiffPairCorners( p, n, params );
+
+            lineP.draggedLine.SetShape( rounded.m_p );
+            lineN.draggedLine.SetShape( reversed ? rounded.m_n.Reverse() : rounded.m_n );
+            anyRounded |= rounded.m_roundedCorners > 0 || rounded.m_laneCorners > 0;
+            break;
+        }
+    }
+
+    return anyRounded;
+}
+
+
+bool MULTI_DRAGGER::roundedPairsFit( NODE* aNode, const std::vector<MDRAG_LINE>& aLines ) const
+{
+    for( size_t i = 0; i < aLines.size(); i++ )
+    {
+        const LINE& line = aLines[i].draggedLine;
+
+        if( LineCollidesWithArcs( aNode, line, COLLISION_SEARCH_OPTIONS() ) )
+            return false;
+
+        for( size_t j = i + 1; j < aLines.size(); j++ )
+        {
+            if( aLines[j].assembledDiffPair && aLines[j].assembledDiffPair == aLines[i].assembledDiffPair )
+                continue;
+
+            if( line.Collide( &aLines[j].draggedLine, aNode, line.Layer() ) )
+                return false;
+        }
+    }
+
+    return true;
+}
+
 
 bool MULTI_DRAGGER::multidragWalkaround( std::vector<MDRAG_LINE>& aCompletedLines )
 {
@@ -741,7 +887,8 @@ bool MULTI_DRAGGER::multidragWalkaround( std::vector<MDRAG_LINE>& aCompletedLine
 
         for( int lidx = 0; lidx < (int) aCompletedLines.size(); lidx++ )
         {
-            MDRAG_LINE& l = aCompletedLines[attempt ? aCompletedLines.size() - 1 - lidx : lidx];
+            const int   lineIndex = attempt ? (int) aCompletedLines.size() - 1 - lidx : lidx;
+            MDRAG_LINE& l = aCompletedLines[lineIndex];
             LINE walk( l.draggedLine );
 
             auto result = tryWalkaround( state->node, l.draggedLine, walk );
@@ -753,7 +900,7 @@ bool MULTI_DRAGGER::multidragWalkaround( std::vector<MDRAG_LINE>& aCompletedLine
             {
                 state->node->Add( walk );
                 state->totalLength += walk.CLine().Length() - l.draggedLine.CLine().Length();
-                state->postWalkLines[lidx] = walk;
+                state->postWalkLines[lineIndex] = walk;
             }
             else
             {
@@ -796,11 +943,33 @@ bool MULTI_DRAGGER::multidragWalkaround( std::vector<MDRAG_LINE>& aCompletedLine
         for( int lidx = 0; lidx < (int) aCompletedLines.size(); lidx++ )
         {
             aCompletedLines[lidx].draggedLine = walkState[ *bestAttempt ].postWalkLines[ lidx ];
-            m_draggedItems.Add( aCompletedLines[lidx].draggedLine );
         }
-   
+
         m_lastNode = walkState[ *bestAttempt ].node;
         delete walkState[1 - *bestAttempt].node;
+
+        for( double scale : { 1.0, 0.5, 0.25 } )
+        {
+            std::vector<MDRAG_LINE> rounded = aCompletedLines;
+
+            if( !roundDraggedPairs( rounded, scale ) || !roundedPairsFit( preWalkNode, rounded ) )
+                continue;
+
+            delete m_lastNode;
+            m_lastNode = preWalkNode->Branch();
+
+            for( MDRAG_LINE& l : rounded )
+            {
+                l.draggedLine.ClearLinks();
+                m_lastNode->Add( l.draggedLine );
+            }
+
+            aCompletedLines = std::move( rounded );
+            break;
+        }
+
+        for( MDRAG_LINE& l : aCompletedLines )
+            m_draggedItems.Add( l.draggedLine );
     }
 
     // trip asan for qa
@@ -914,7 +1083,7 @@ bool MULTI_DRAGGER::multidragShove( std::vector<MDRAG_LINE>& aCompletedLines )
     {
         if( completedIndices.find( ml.mdragIndex ) == completedIndices.end() )
         {
-            LINE preserved( ml.originalLine );
+            LINE preserved( ml.dpRounding ? ml.assembledOrigLine : ml.originalLine );
             preserved.ClearLinks();
             m_lastNode->Add( preserved );
         }
@@ -1224,6 +1393,9 @@ bool MULTI_DRAGGER::Drag( const VECTOR2I& aP )
         if( res )
             break;
     }
+
+    if( Settings().Mode() != RM_Walkaround )
+        roundDraggedPairs( completed );
 
     switch( Settings().Mode() )
     {

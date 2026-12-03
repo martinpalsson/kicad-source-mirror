@@ -260,6 +260,7 @@ bool MEANDER_PLACER::doMove( const VECTOR2I& aP, ITEM* aEndItem, long long int a
             if( i < 0 )
                 i = tuned.SegmentCount();
 
+            i--;
             continue;
         }
 

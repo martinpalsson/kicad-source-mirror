@@ -901,6 +901,19 @@ void MEANDERED_LINE::AddPtAndArc( const VECTOR2I& aPt1, const SHAPE_ARC& aArc2 )
 }
 
 
+void MEANDERED_LINE::AddPath( const SHAPE_LINE_CHAIN& aPathP, const SHAPE_LINE_CHAIN& aPathN )
+{
+    MEANDER_SHAPE* m = new MEANDER_SHAPE( m_placer, m_width, m_dual );
+
+    m->MakePath( aPathP, aPathN );
+
+    if( aPathP.PointCount() )
+        m_last = aPathP.CLastPoint();
+
+    m_meanders.push_back( m );
+}
+
+
 void MEANDER_SHAPE::MakeCorner( const VECTOR2I& aP1, const VECTOR2I& aP2 )
 {
     SetType( MT_CORNER );
@@ -922,6 +935,19 @@ void MEANDER_SHAPE::MakeArc( const SHAPE_ARC& aArc1, const SHAPE_ARC& aArc2 )
     m_shapes[1].Append( aArc2 );
     m_clippedBaseSeg.A = aArc1.GetP1();
     m_clippedBaseSeg.B = aArc1.GetP1();
+}
+
+
+void MEANDER_SHAPE::MakePath( const SHAPE_LINE_CHAIN& aPathP, const SHAPE_LINE_CHAIN& aPathN )
+{
+    SetType( MT_CORNER );
+    m_shapes[0] = aPathP;
+    m_shapes[1] = aPathN;
+
+    const SHAPE_LINE_CHAIN& path = aPathP.PointCount() ? aPathP : aPathN;
+
+    m_clippedBaseSeg.A = path.CLastPoint();
+    m_clippedBaseSeg.B = path.CLastPoint();
 }
 
 

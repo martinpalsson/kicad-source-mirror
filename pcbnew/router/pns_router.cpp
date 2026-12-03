@@ -273,7 +273,7 @@ bool ROUTER::StartDragging( const VECTOR2I& aP, ITEM_SET aStartItems, int aDragM
     aStartItems.Count( ITEM::SEGMENT_T | ITEM::ARC_T ), useMultidragger?1:0 ));
 
     // we use MULTI_DRAGGER also for differential pairs (with somewhat different optimization strategy)
-    if( !useMultidragger && Settings().GetKeepDPCouplingWhenDragging() )
+    if( !useMultidragger && Settings().GetKeepDPCouplingWhenDragging() && aStartItems.Count( ITEM::ARC_T ) == 0 )
     {
         useMultidragger = hasDiffPairMembers( aStartItems );
     }

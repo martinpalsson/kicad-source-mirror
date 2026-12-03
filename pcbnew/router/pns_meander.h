@@ -260,6 +260,8 @@ public:
      */
     void MakeArc( const SHAPE_ARC& aArc1, const SHAPE_ARC& aArc2 = SHAPE_ARC() );
 
+    void MakePath( const SHAPE_LINE_CHAIN& aPathP, const SHAPE_LINE_CHAIN& aPathN );
+
     /**
      * Change the amplitude of the meander shape to aAmpl and recalculates the resulting
      * line chain.
@@ -530,6 +532,8 @@ public:
      * @param aPt2 corner point of the 2nd line (if m_dual == true).
      */
     void AddArcAndPt( const SHAPE_ARC& aArc1, const VECTOR2I& aPt2 );
+
+    void AddPath( const SHAPE_LINE_CHAIN& aPathP, const SHAPE_LINE_CHAIN& aPathN );
 
     /**
      * Create a dummy meander shape representing an arc corner.  Allows representing existing

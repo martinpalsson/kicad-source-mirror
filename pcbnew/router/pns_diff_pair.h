@@ -317,6 +317,8 @@ public:
         return m_fitVias;
     }
 
+    void SetContinuationLead( int aLength ) { m_continuationLead = aLength; }
+
     void BuildForCursor( const VECTOR2I& aCursorPos, int aDirectionMask = -1 );
     void BuildOrthoProjections( DP_GATEWAYS& aEntries, const VECTOR2I& aCursorPos, int aOrthoScore );
     void BuildGeneric( const VECTOR2I& p0_p, const VECTOR2I& p0_n, int aColinearityThreshold = 0,
@@ -370,6 +372,7 @@ private:
 
     DP_DIMENSIONS m_dims;
     bool m_fitVias;
+    int  m_continuationLead = 0;
     std::vector<DP_GATEWAY> m_gateways;
 };
 

@@ -137,31 +137,27 @@ static bool commonParallelProjection( const PCB_ARC& p, const PCB_ARC& n, SHAPE_
     SHAPE_ARC n_arc( n_start, n.GetMid(), n_end, 0 );
 
     EDA_ANGLE p_start_angle = p_arc.GetStartAngle();
-
-    // Rotate the arcs to a common 0 starting angle
-    p_arc.Rotate( p_start_angle, p_center );
-    n_arc.Rotate( p_start_angle, n_center );
-
-    EDA_ANGLE p_end_angle = p_arc.GetEndAngle();
-    EDA_ANGLE n_start_angle = n_arc.GetStartAngle();
-    EDA_ANGLE n_end_angle = n_arc.GetEndAngle();
+    EDA_ANGLE p_sweep = std::abs( p_arc.GetCentralAngle() );
+    EDA_ANGLE n_offset = ( n_arc.GetStartAngle() - p_start_angle ).Normalize();
+    EDA_ANGLE n_sweep = std::abs( n_arc.GetCentralAngle() );
 
     // Determine overlap region
     EDA_ANGLE clip_start_angle, clip_end_angle;
+    EDA_ANGLE clip_total_angle = ANGLE_0;
 
-    // No overlap when n starts after p ends or n ends before p starts
-    if( n_start_angle >= p_end_angle || n_end_angle <= EDA_ANGLE(0) )
-        return false;
+    for( const EDA_ANGLE& n_start_angle : { n_offset, n_offset - ANGLE_360 } )
+    {
+        EDA_ANGLE overlap_start = std::max( ANGLE_0, n_start_angle );
+        EDA_ANGLE overlap_end = std::min( p_sweep, n_start_angle + n_sweep );
 
-    // Calculate the start and end angles of the overlap
-    clip_start_angle = std::max( EDA_ANGLE(0), n_start_angle );
-    clip_end_angle = std::min( p_end_angle, n_end_angle );
+        if( overlap_end - overlap_start > clip_total_angle )
+        {
+            clip_start_angle = overlap_start;
+            clip_end_angle = overlap_end;
+            clip_total_angle = overlap_end - overlap_start;
+        }
+    }
 
-    // Calculate the total angle of the overlap
-    EDA_ANGLE clip_total_angle = clip_end_angle - clip_start_angle;
-
-    // Now we reset the angles.  However, note that the convention here for adding angles
-    // is OPPOSITE the Rotate convention above.  So this undoes the rotation.
     clip_start_angle += p_start_angle;
     clip_end_angle += p_start_angle;
     clip_start_angle.Normalize();
@@ -272,7 +268,8 @@ struct DIFF_PAIR_ITEMS
     // UUID order, since the first item of each polarity places the uncoupled-length marker
     std::set<BOARD_CONNECTED_ITEM*, CompareByUuid> itemsP, itemsN;
     std::vector<DIFF_PAIR_COUPLED_SEGMENTS>        coupled;
-    int totalCoupled;
+    int totalCoupledN;
+    int totalCoupledP;
     int totalLengthN;
     int totalLengthP;
 };
@@ -576,7 +573,8 @@ bool test::DRC_TEST_PROVIDER_DIFF_PAIR_COUPLING::Run()
 
         extractDiffPairCoupledItems( itemSet );
 
-        itemSet.totalCoupled = 0;
+        itemSet.totalCoupledN = 0;
+        itemSet.totalCoupledP = 0;
         itemSet.totalLengthN = 0;
         itemSet.totalLengthP = 0;
 
@@ -610,7 +608,8 @@ bool test::DRC_TEST_PROVIDER_DIFF_PAIR_COUPLING::Run()
 
         for( DIFF_PAIR_COUPLED_SEGMENTS& dp : itemSet.coupled )
         {
-            int length = dp.isArc ? dp.coupledArcN.GetLength() : dp.coupledN.Length();
+            int lengthN = dp.isArc ? dp.coupledArcN.GetLength() : dp.coupledN.Length();
+            int lengthP = dp.isArc ? dp.coupledArcP.GetLength() : lengthN;
             wxCHECK2( dp.parentN && dp.parentP, continue );
 
             std::shared_ptr<KIGFX::VIEW_OVERLAY> overlay = m_drcEngine->GetDebugOverlay();
@@ -627,7 +626,7 @@ bool test::DRC_TEST_PROVIDER_DIFF_PAIR_COUPLING::Run()
             }
 
             // drc_dbg( 10, wxT( "               len %d gap %ld l %d\n" ),
-            //          length,
+            //          lengthN,
             //          (long int) dp.computedGap,
             //          (int) dp.parentP->GetLayer() );
 
@@ -649,16 +648,21 @@ bool test::DRC_TEST_PROVIDER_DIFF_PAIR_COUPLING::Run()
             }
 
             if( !dp.couplingFailMin && !dp.couplingFailMax )
-                itemSet.totalCoupled += length;
+            {
+                itemSet.totalCoupledN += lengthN;
+                itemSet.totalCoupledP += lengthP;
+            }
         }
 
         int totalLen = std::max( itemSet.totalLengthN, itemSet.totalLengthP );
 
         REPORT_AUX( wxString::Format( wxT( "   - coupled length: %s, total length: %s" ),
-                                      MessageTextFromValue( itemSet.totalCoupled ),
+                                      MessageTextFromValue( std::max( itemSet.totalCoupledN,
+                                                                      itemSet.totalCoupledP ) ),
                                       MessageTextFromValue( totalLen ) ) );
 
-        int  totalUncoupled = totalLen - itemSet.totalCoupled;
+        int  totalUncoupled = std::max( itemSet.totalLengthN - itemSet.totalCoupledN,
+                                        itemSet.totalLengthP - itemSet.totalCoupledP );
         bool uncoupledViolation = false;
 
         if( key.uncoupledConstraint && ( !itemSet.itemsP.empty() || !itemSet.itemsN.empty() ) )

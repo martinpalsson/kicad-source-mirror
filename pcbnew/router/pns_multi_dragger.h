@@ -22,11 +22,13 @@
 #define __PNS_MULTI_DRAGGER_H
 
 #include <memory>
+#include <optional>
 #include <math/vector2d.h>
 
 #include "pns_node.h"
 #include "pns_via.h"
 #include "pns_line.h"
+#include "pns_diff_pair_rounding.h"
 #include "pns_drag_algo.h"
 #include "pns_itemset.h"
 #include "pns_layerset.h"
@@ -145,6 +147,7 @@ private:
         LINE preShoveLine; // result of the drag calculation
 
         bool dpPolarity    = false; // false = -
+        std::optional<DP_ROUNDING_PARAMS> dpRounding;
         bool dragOK        = false;
         bool isPrimaryLine = false; // when true, it's the "leader"/"primary one" - the one the cursor is attached to
         bool clipDone      = false;
@@ -159,6 +162,9 @@ private:
     bool multidragMarkObstacles ( std::vector<MDRAG_LINE>& aCompletedLines );
     bool multidragShove ( std::vector<MDRAG_LINE>& aCompletedLines );
     bool multidragWalkaround ( std::vector<MDRAG_LINE>& aCompletedLines );
+    void unroundPair( MDRAG_LINE& aLineP, MDRAG_LINE& aLineN ) const;
+    bool roundDraggedPairs( std::vector<MDRAG_LINE>& aLines, double aScale = 1.0 ) const;
+    bool roundedPairsFit( NODE* aNode, const std::vector<MDRAG_LINE>& aLines ) const;
     void restoreLeaderSegments( std::vector<MDRAG_LINE>& aCompletedLines );
     int findNewLeaderSegment( const MDRAG_LINE& aLine ) const;
     bool tryWalkaround( NODE* aNode, LINE& aOrig, LINE& aWalk );

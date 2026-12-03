@@ -119,10 +119,28 @@ bool DP_PRIMITIVE_PAIR::Directional() const
 }
 
 
+static SEG endTangent( const ITEM* aItem, const VECTOR2I& aAnchor )
+{
+    if( aItem->OfKind( ITEM::SEGMENT_T ) )
+        return static_cast<const SEGMENT*>( aItem )->Seg();
+
+    const SHAPE_ARC& arc = static_cast<const ARC*>( aItem )->CArc();
+    VECTOR2I         tangent = ( aAnchor - arc.GetCenter() ).Perpendicular();
+
+    if( tangent.Dot( aAnchor - arc.GetArcMid() ) < 0 )
+        tangent = -tangent;
+
+    return SEG( aAnchor - tangent, aAnchor );
+}
+
+
 DIRECTION_45 DP_PRIMITIVE_PAIR::anchorDirection( const ITEM* aItem, const VECTOR2I& aP ) const
 {
     if( !aItem->OfKind( ITEM::SEGMENT_T | ITEM::ARC_T ) )
         return DIRECTION_45();
+
+    if( aItem->OfKind( ITEM::ARC_T ) )
+        return DIRECTION_45( endTangent( aItem, aP ) );
 
     if( aItem->Anchor( 0 ) == aP )
         return DIRECTION_45( aItem->Anchor( 0 ) - aItem->Anchor( 1 ) );
@@ -155,6 +173,11 @@ void DP_PRIMITIVE_PAIR::CursorOrientation( const VECTOR2I& aCursorPos, VECTOR2I&
             aDirection = aDirection.Resize( ( aP - aN ).EuclideanNorm() );
             return;
         }
+    }
+    else if( m_primP->OfKind( ITEM::ARC_T ) && m_primN->OfKind( ITEM::ARC_T ) )
+    {
+        aP = m_anchorP;
+        aN = m_anchorN;
     }
     else
     {
@@ -353,7 +376,7 @@ bool DIFF_PAIR::BuildInitial( const DP_GATEWAY& aEntry, const DP_GATEWAY& aTarge
         distP = m_n.Distance( m_p.CLastPoint() );
         distN = m_p.Distance( m_n.CLastPoint() );
 
-        threshold = ( m_dims.ViaDiameter() / 2 + 1 ) + m_dims.MinClearance() - m_dims.Width() / 2;
+        threshold = ( m_dims.ViaDiameter() / 2 + 1 ) + m_dims.MinClearance() + m_dims.Width() / 2;
 
         if( distP < threshold || distN < threshold )
         {
@@ -928,13 +951,13 @@ void DP_GATEWAYS::buildDpContinuation( const DP_PRIMITIVE_PAIR& aPair, bool aIsD
     SEG sN( aPair.AnchorN(), aPair.AnchorN() + perp );
     SEG sP( aPair.AnchorP(), aPair.AnchorP() + perp );
 
-    SEGMENT* primN = static_cast<SEGMENT*>( aPair.PrimN() );
-    SEGMENT* primP = static_cast<SEGMENT*>( aPair.PrimP() );
+    const SEG segN = endTangent( aPair.PrimN(), aPair.AnchorN() );
+    const SEG segP = endTangent( aPair.PrimP(), aPair.AnchorP() );
 
-    int gap = primP->Seg().LineDistance( aPair.AnchorN() );
+    int gap = segP.LineDistance( aPair.AnchorN() );
 
-    OPT_VECTOR2I ipN = sN.IntersectLines( primP->Seg() );
-    OPT_VECTOR2I ipP = sP.IntersectLines( primN->Seg() );
+    OPT_VECTOR2I ipN = sN.IntersectLines( segP );
+    OPT_VECTOR2I ipP = sP.IntersectLines( segN );
 
     PNS_DBG( dbg, Message, wxString::Format( "buildDpCont: gap=%d dn=%s dp=%s", gap, dN.Format(), dP.Format() ) );
     PNS_DBG( dbg, AddItem, aPair.PrimP(), RED, 100000, "+" );
@@ -945,17 +968,25 @@ void DP_GATEWAYS::buildDpContinuation( const DP_PRIMITIVE_PAIR& aPair, bool aIsD
     leadP.Append( aPair.AnchorP() );
     leadN.Append( aPair.AnchorN() );
 
-    if( ipN && !primP->Seg().Contains( *ipN ) )
+    if( ipN && !segP.Contains( *ipN ) )
     {
         leadP.Append( *ipN );
     }
 
-    if( ipP && !primN->Seg().Contains( *ipP ) )
+    if( ipP && !segN.Contains( *ipP ) )
     {
         leadN.Append( *ipP );
     }
 
     // now leadP/leadN are aligned for a 0/180-degree turn
+
+    if( m_continuationLead > 0 )
+    {
+        VECTOR2I lead = dP.ToVector().Resize( m_continuationLead );
+
+        leadP.Append( leadP.CLastPoint() + lead );
+        leadN.Append( leadN.CLastPoint() + lead );
+    }
 
     DP_GATEWAY gw0( leadP.CPoint( -1 ), leadN.CPoint( -1 ), !aIsDiagonal );
     gw0.SetPriority( 100 );

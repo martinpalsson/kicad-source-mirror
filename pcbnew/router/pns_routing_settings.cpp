@@ -55,6 +55,7 @@ ROUTING_SETTINGS::ROUTING_SETTINGS( JSON_SETTINGS* aParent, const std::string& a
     m_diffPairGapPickupRatioThreshold = 2.5;
     m_diffPairGapCouplingRecognitionThreshold = 0.05;
     m_diffPairWidthToMiterRatio = 3.0;
+    m_diffPairCornerRadiusRatio = DEFAULT_DIFF_PAIR_CORNER_RADIUS_RATIO;
     m_autoPosture = true;
     m_fixAllSegments = true;
     m_restrictAngles = false;
@@ -112,6 +113,8 @@ ROUTING_SETTINGS::ROUTING_SETTINGS( JSON_SETTINGS* aParent, const std::string& a
 
     m_params.emplace_back( new PARAM<double>( "walkaround_hug_length_threshold",     &m_walkaroundHugLengthThreshold,     1.5 ) );
     m_params.emplace_back( new PARAM<double>( "diff_pair_width_to_miter_ratio",     &m_diffPairWidthToMiterRatio,     3.0 ) );
+    m_params.emplace_back( new PARAM<double>( "diff_pair_corner_radius_ratio", &m_diffPairCornerRadiusRatio,
+            DEFAULT_DIFF_PAIR_CORNER_RADIUS_RATIO, 0.0, MAX_DIFF_PAIR_CORNER_RADIUS_RATIO ) );
 
     LoadFromFile();
 }

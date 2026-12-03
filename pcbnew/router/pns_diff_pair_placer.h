@@ -31,6 +31,7 @@
 #include "pns_line.h"
 #include "pns_algo_base.h"
 #include "pns_diff_pair.h"
+#include "pns_diff_pair_rounding.h"
 
 #include "pns_placement_algo.h"
 
@@ -162,6 +163,7 @@ public:
 private:
     static constexpr int DP_DEFAULT_GAP_EPSILON = 1000;
     static constexpr double DP_CPR_SWITCH_POSTURE_RATIO = 10.0;
+    static constexpr int DP_PINCHED_GAP_PENALTY = 100;
 
     int viaGap() const;
     int gap() const;
@@ -204,6 +206,21 @@ private:
 
     bool routeHead( const VECTOR2I& aP );
     bool tryWalkDp( NODE* aNode, DIFF_PAIR& aPair, bool aSolidsOnly );
+
+    bool roundedCorners() const;
+    int  maxInnerRadius() const;
+    int  continuationLead() const;
+    int  countUnroundableCorners( const SHAPE_LINE_CHAIN& aP, const SHAPE_LINE_CHAIN& aN,
+                                  bool aCountPinches = true ) const;
+    int  keepBestRoundedFits( std::vector<DP_GATEWAYS::FIT_RESULT>& aFits ) const;
+    void dropFitsHittingPads( std::vector<DP_GATEWAYS::FIT_RESULT>& aFits ) const;
+    bool routeAndWalk( const VECTOR2I& aP, bool aSolidsOnly, bool& aWalked );
+    void removeCoveredStubs( NODE* aNode, const LINE& aLatest );
+    void trimShortEnd();
+    DP_ROUNDING_PARAMS roundingParams( int aMaxInnerRadius ) const;
+    void roundPair( DIFF_PAIR& aPair, int aMaxInnerRadius ) const;
+    bool fitRoundedDp( NODE* aNode, const DIFF_PAIR& aSkeleton, bool aSolidsOnly, DIFF_PAIR& aResult );
+    bool tryWalkRoundedDp( NODE* aNode, DIFF_PAIR& aPair, bool aSolidsOnly );
 
     /// route step, walk around mode
     bool rhWalkOnly( const VECTOR2I& aP );
@@ -282,9 +299,11 @@ private:
     bool m_startsOnVia;
     bool m_orthoMode;
     bool m_snapOnTarget;
+    bool m_avoidPads = false;
 
     VECTOR2I m_currentEnd, m_currentStart;
     DIFF_PAIR m_currentTrace;
+    SHAPE_LINE_CHAIN m_skeletonP, m_skeletonN;
     std::optional<DP_PRIMITIVE_PAIR> m_target;
     bool m_currentTraceOk;
 

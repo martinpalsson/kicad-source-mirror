@@ -25,11 +25,15 @@
 #include "pns_shove.h"
 #include "pns_router.h"
 #include "pns_diff_pair_placer.h"
+#include "pns_arc.h"
+#include "pns_diff_pair_rounding.h"
 #include "pns_solid.h"
 #include "pns_topology.h"
 #include "pns_debug_decorator.h"
 #include "pns_arc.h"
 #include "pns_utils.h"
+
+#include <set>
 
 namespace PNS {
 
@@ -128,8 +132,8 @@ bool DIFF_PAIR_PLACER::rhMarkObstacles( const VECTOR2I& aP )
         return true;
     };
 
-    bool collP = ( m_currentNode->CheckColliding( &m_currentTrace.PLine(), ctxOpts ) ).has_value();
-    bool collN = ( m_currentNode->CheckColliding( &m_currentTrace.NLine(), ctxOpts ) ).has_value();
+    bool collP = LineCollidesWithArcs( m_currentNode, m_currentTrace.PLine(), ctxOpts );
+    bool collN = LineCollidesWithArcs( m_currentNode, m_currentTrace.NLine(), ctxOpts );
 
     m_fitOk = !( collP || collN );
 
@@ -370,12 +374,414 @@ bool DIFF_PAIR_PLACER::tryWalkDp( NODE* aNode, DIFF_PAIR &aPair, bool aSolidsOnl
 }
 
 
-bool DIFF_PAIR_PLACER::rhWalkOnly( const VECTOR2I& aP )
+bool DIFF_PAIR_PLACER::roundedCorners() const
 {
-    if( !routeHead ( aP ) )
+    return Settings().GetCornerMode() == DIRECTION_45::ROUNDED_45
+           || Settings().GetCornerMode() == DIRECTION_45::ROUNDED_90;
+}
+
+
+int DIFF_PAIR_PLACER::maxInnerRadius() const
+{
+    return KiROUND( Settings().DiffPairCornerRadiusRatio() * gap() );
+}
+
+
+int DIFF_PAIR_PLACER::continuationLead() const
+{
+    if( !roundedCorners() )
+        return 0;
+
+    return KiROUND( maxInnerRadius() * std::tan( M_PI / 8.0 ) );
+}
+
+
+DP_ROUNDING_PARAMS DIFF_PAIR_PLACER::roundingParams( int aMaxInnerRadius ) const
+{
+    DP_ROUNDING_PARAMS params;
+    params.m_spacing = gap();
+    params.m_tolerance = DP_DEFAULT_GAP_EPSILON;
+    params.m_maxInnerRadius = aMaxInnerRadius;
+    params.m_minEndLength = m_snapOnTarget ? 0 : gap();
+
+    return params;
+}
+
+
+void DIFF_PAIR_PLACER::roundPair( DIFF_PAIR& aPair, int aMaxInnerRadius ) const
+{
+    DP_ROUNDING_RESULT rounded = RoundDiffPairCorners( aPair.CP(), aPair.CN(), roundingParams( aMaxInnerRadius ) );
+
+    aPair.SetShape( rounded.m_p, rounded.m_n );
+}
+
+
+int DIFF_PAIR_PLACER::countUnroundableCorners( const SHAPE_LINE_CHAIN& aP, const SHAPE_LINE_CHAIN& aN,
+                                               bool aCountPinches ) const
+{
+    const DP_ROUNDING_RESULT rounded = RoundDiffPairCorners( aP, aN, roundingParams( maxInnerRadius() ) );
+    int                      count = rounded.m_droppedCorners + rounded.m_acuteCorners;
+
+    int pinch = gap();
+
+    if( aP.PointCount() > 0 && aN.PointCount() > 0 )
+    {
+        pinch = std::min( pinch, static_cast<int>( ( aP.CPoint( 0 ) - aN.CPoint( 0 ) ).EuclideanNorm() ) );
+        pinch = std::min( pinch, static_cast<int>( ( aP.CLastPoint() - aN.CLastPoint() ).EuclideanNorm() ) );
+    }
+
+    for( int i = 0; aCountPinches && i < aP.SegmentCount(); i++ )
+    {
+        for( int j = 0; j < aN.SegmentCount(); j++ )
+        {
+            if( aP.CSegment( i ).Distance( aN.CSegment( j ) ) < pinch - DP_DEFAULT_GAP_EPSILON )
+                count += DP_PINCHED_GAP_PENALTY;
+        }
+    }
+
+    if( !m_snapOnTarget && !m_placingVia && aP.SegmentCount() > 0 && aN.SegmentCount() > 0
+        && DIRECTION_45( aP.CSegment( -1 ) ) != DIRECTION_45( aN.CSegment( -1 ) ) )
+    {
+        count++;
+    }
+
+    if( m_prevPair && m_prevPair->Directional() && aP.SegmentCount() > 0 && aN.SegmentCount() > 0 )
+    {
+        if( DIRECTION_45( aP.CSegment( 0 ) ) != m_prevPair->DirP() )
+            count++;
+
+        if( DIRECTION_45( aN.CSegment( 0 ) ) != m_prevPair->DirN() )
+            count++;
+    }
+
+    if( m_snapOnTarget && m_target && m_target->Directional() && aP.SegmentCount() > 0
+        && aN.SegmentCount() > 0 )
+    {
+        if( DIRECTION_45( aP.CSegment( -1 ) ).Opposite() != m_target->DirP() )
+            count++;
+
+        if( DIRECTION_45( aN.CSegment( -1 ) ).Opposite() != m_target->DirN() )
+            count++;
+    }
+
+    return count;
+}
+
+
+void DIFF_PAIR_PLACER::trimShortEnd()
+{
+    SHAPE_LINE_CHAIN p( m_skeletonP );
+    SHAPE_LINE_CHAIN n( m_skeletonN );
+
+    p.Simplify2();
+    n.Simplify2();
+
+    const int dropped = countUnroundableCorners( p, n, false );
+
+    if( dropped == 0 || p.SegmentCount() < 2 || n.SegmentCount() < 2 )
+        return;
+
+    if( p.SegmentCount() >= 3 && n.SegmentCount() >= 3 )
+    {
+        const SEG legP = p.CSegment( -3 );
+        const SEG legN = n.CSegment( -3 );
+
+        if( DIRECTION_45( legP ) == DIRECTION_45( p.CSegment( -1 ) )
+            && DIRECTION_45( legN ) == DIRECTION_45( n.CSegment( -1 ) )
+            && DIRECTION_45( legP ) == DIRECTION_45( legN ) )
+        {
+            const VECTOR2I   middle = ( p.CLastPoint() + n.CLastPoint() ) / 2;
+            SHAPE_LINE_CHAIN straightP( p );
+            SHAPE_LINE_CHAIN straightN( n );
+
+            straightP.Remove( -2, -1 );
+            straightN.Remove( -2, -1 );
+            straightP.SetPoint( -1, legP.LineProject( middle ) );
+            straightN.SetPoint( -1, legN.LineProject( middle ) );
+
+            if( countUnroundableCorners( straightP, straightN, false ) < dropped )
+            {
+                m_skeletonP = straightP;
+                m_skeletonN = straightN;
+                return;
+            }
+        }
+    }
+
+    p.Remove( -1 );
+    n.Remove( -1 );
+
+    const DIRECTION_45 dir( p.CSegment( -1 ) );
+
+    if( DIRECTION_45( n.CSegment( -1 ) ) != dir || countUnroundableCorners( p, n, false ) >= dropped )
+        return;
+
+    const VECTOR2I unit( sign( p.CSegment( -1 ).B.x - p.CSegment( -1 ).A.x ),
+                         sign( p.CSegment( -1 ).B.y - p.CSegment( -1 ).A.y ) );
+    const VECTOR2I delta = p.CLastPoint() - n.CLastPoint();
+    const int64_t  ahead = ( int64_t( delta.x ) * unit.x + int64_t( delta.y ) * unit.y ) / unit.SquaredEuclideanNorm();
+
+    SHAPE_LINE_CHAIN& longer = ahead > 0 ? p : n;
+    const VECTOR2I    back = unit * static_cast<int>( std::abs( ahead ) );
+
+    if( back.EuclideanNorm() < longer.CSegment( -1 ).Length() )
+        longer.SetPoint( -1, longer.CLastPoint() - back );
+
+    m_skeletonP = p;
+    m_skeletonN = n;
+}
+
+
+int DIFF_PAIR_PLACER::keepBestRoundedFits( std::vector<DP_GATEWAYS::FIT_RESULT>& aFits ) const
+{
+    std::vector<int> dropped;
+
+    if( m_avoidPads )
+        dropFitsHittingPads( aFits );
+
+    for( const DP_GATEWAYS::FIT_RESULT& fit : aFits )
+    {
+        dropped.push_back( countUnroundableCorners( fit.p, fit.n ) );
+
+        if( getenv( "DP_DBG" ) )
+        {
+            fprintf( stderr, "TMPFIT %d score %d P", dropped.back(), fit.score );
+            for( int q = 0; q < fit.p.PointCount(); q++ ) fprintf( stderr, " %d,%d", fit.p.CPoint( q ).x / 1000, fit.p.CPoint( q ).y / 1000 );
+            fprintf( stderr, " N" );
+            for( int q = 0; q < fit.n.PointCount(); q++ ) fprintf( stderr, " %d,%d", fit.n.CPoint( q ).x / 1000, fit.n.CPoint( q ).y / 1000 );
+            fprintf( stderr, "\n" );
+        }
+    }
+
+    if( dropped.empty() )
+        return std::numeric_limits<int>::max();
+
+    const int                            fewest = *std::min_element( dropped.begin(), dropped.end() );
+    std::vector<DP_GATEWAYS::FIT_RESULT> kept;
+
+    for( size_t i = 0; i < aFits.size(); i++ )
+    {
+        if( dropped[i] == fewest )
+            kept.push_back( aFits[i] );
+    }
+
+    aFits = std::move( kept );
+
+    return fewest;
+}
+
+
+void DIFF_PAIR_PLACER::dropFitsHittingPads( std::vector<DP_GATEWAYS::FIT_RESULT>& aFits ) const
+{
+    COLLISION_SEARCH_OPTIONS opts;
+    opts.m_kindMask = ITEM::SOLID_T;
+    opts.m_filter = [this]( const ITEM* aTestItem, const ITEM* aRefItem ) -> bool
+    {
+        return aTestItem->Net() != m_netP && aTestItem->Net() != m_netN;
+    };
+
+    std::vector<DP_GATEWAYS::FIT_RESULT> clear;
+
+    for( const DP_GATEWAYS::FIT_RESULT& fit : aFits )
+    {
+        DIFF_PAIR candidate( m_currentTrace );
+        candidate.SetNets( m_netP, m_netN );
+        candidate.SetShape( fit.p, fit.n );
+
+        if( !m_currentNode->CheckColliding( &candidate.PLine(), opts )
+            && !m_currentNode->CheckColliding( &candidate.NLine(), opts ) )
+        {
+            clear.push_back( fit );
+        }
+    }
+
+    if( !clear.empty() )
+        aFits = std::move( clear );
+}
+
+
+bool DIFF_PAIR_PLACER::fitRoundedDp( NODE* aNode, const DIFF_PAIR& aSkeleton, bool aSolidsOnly, DIFF_PAIR& aResult )
+{
+    COLLISION_SEARCH_OPTIONS opts;
+    opts.m_kindMask = aSolidsOnly ? ITEM::SOLID_T : ITEM::ANY_T;
+    opts.m_filter = [this]( const ITEM* aTestItem, const ITEM* aRefItem ) -> bool
+    {
+        return aTestItem->Net() != m_netP && aTestItem->Net() != m_netN;
+    };
+
+    for( int radius : { maxInnerRadius(), maxInnerRadius() / 2, maxInnerRadius() / 4, 0 } )
+    {
+        DIFF_PAIR candidate( aSkeleton );
+        roundPair( candidate, radius );
+
+        if( !LineCollidesWithArcs( aNode, candidate.PLine(), opts )
+            && !LineCollidesWithArcs( aNode, candidate.NLine(), opts ) )
+        {
+            aResult.SetShape( candidate );
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+bool DIFF_PAIR_PLACER::tryWalkRoundedDp( NODE* aNode, DIFF_PAIR& aPair, bool aSolidsOnly )
+{
+    DIFF_PAIR skeleton( aPair );
+    skeleton.SetShape( m_skeletonP, m_skeletonN );
+
+    DIFF_PAIR optimized( skeleton );
+    OPTIMIZER( aNode ).Optimize( &optimized );
+
+    if( fitRoundedDp( aNode, optimized, aSolidsOnly, aPair ) || fitRoundedDp( aNode, skeleton, aSolidsOnly, aPair ) )
+        return true;
+
+    DIFF_PAIR walked( skeleton );
+
+    if( tryWalkDp( aNode, walked, aSolidsOnly ) && walked.CP().SegmentCount() > 0 && walked.CN().SegmentCount() > 0
+        && fitRoundedDp( aNode, walked, aSolidsOnly, aPair ) )
+    {
+        return true;
+    }
+
+    aPair.SetShape( skeleton );
+    roundPair( aPair, maxInnerRadius() );
+
+    return false;
+}
+
+
+void DIFF_PAIR_PLACER::removeCoveredStubs( NODE* aNode, const LINE& aLatest )
+{
+    const SHAPE_LINE_CHAIN& latest = aLatest.CLine();
+    const int               tolerance = 1000;
+
+    if( latest.PointCount() < 2 )
+        return;
+
+    auto onLatest = [&]( const VECTOR2I& aPoint )
+    {
+        return latest.SquaredDistance( aPoint ) <= SEG::Square( tolerance );
+    };
+
+    auto isOwnSegment = [&]( const VECTOR2I& aA, const VECTOR2I& aB )
+    {
+        for( int i = 0; i < latest.SegmentCount(); i++ )
+        {
+            const SEG seg = latest.CSegment( i );
+
+            if( ( seg.A == aA && seg.B == aB ) || ( seg.A == aB && seg.B == aA ) )
+                return true;
+        }
+
+        return false;
+    };
+
+    auto isFreeEnd = [&]( const VECTOR2I& aPoint, const ITEM* aItem )
+    {
+        const JOINT* joint = aNode->FindJoint( aPoint, aItem );
+
+        return joint && joint->LinkCount() == 1;
+    };
+
+    bool removed = true;
+
+    while( removed )
+    {
+        removed = false;
+
+        std::set<ITEM*> items;
+        aNode->AllItemsInNet( aLatest.Net(), items, ITEM::SEGMENT_T | ITEM::ARC_T );
+
+        for( ITEM* item : items )
+        {
+            if( item->IsLocked() || !item->Layers().Overlaps( aLatest.Layer() ) )
+                continue;
+
+            LINKED_ITEM* linked = static_cast<LINKED_ITEM*>( item );
+            VECTOR2I     a = linked->Anchor( 0 );
+            VECTOR2I     b = linked->Anchor( 1 );
+            VECTOR2I     middle = ( a + b ) / 2;
+
+            if( item->Kind() == ITEM::ARC_T )
+                middle = static_cast<const SHAPE_ARC*>( item->Shape( -1 ) )->GetArcMid();
+            else if( isOwnSegment( a, b ) )
+                continue;
+
+            if( !onLatest( a ) || !onLatest( b ) || !onLatest( middle ) )
+                continue;
+
+            if( !isFreeEnd( a, item ) && !isFreeEnd( b, item ) )
+                continue;
+
+            aNode->Remove( linked );
+            removed = true;
+            break;
+        }
+    }
+}
+
+
+bool DIFF_PAIR_PLACER::routeAndWalk( const VECTOR2I& aP, bool aSolidsOnly, bool& aWalked )
+{
+    auto walk = [&]()
+    {
+        return roundedCorners() ? tryWalkRoundedDp( m_currentNode, m_currentTrace, aSolidsOnly )
+                                : tryWalkDp( m_currentNode, m_currentTrace, aSolidsOnly );
+    };
+
+    auto usable = [&]()
+    {
+        return m_currentTrace.CP().SegmentCount() > 0 && m_currentTrace.CN().SegmentCount() > 0;
+    };
+
+    m_avoidPads = false;
+
+    if( !routeHead( aP ) )
         return false;
 
-    m_fitOk = tryWalkDp( m_currentNode, m_currentTrace, false );
+    aWalked = walk();
+
+    if( aWalked && usable() )
+        return true;
+
+    DIFF_PAIR                        trace( m_currentTrace );
+    SHAPE_LINE_CHAIN                 skeletonP( m_skeletonP );
+    SHAPE_LINE_CHAIN                 skeletonN( m_skeletonN );
+    bool                             snapOnTarget = m_snapOnTarget;
+    std::optional<DP_PRIMITIVE_PAIR> target( m_target );
+
+    m_avoidPads = true;
+
+    bool retried = routeHead( aP ) && walk() && usable();
+
+    m_avoidPads = false;
+
+    if( retried )
+    {
+        aWalked = true;
+        return true;
+    }
+
+    m_currentTrace = trace;
+    m_skeletonP = skeletonP;
+    m_skeletonN = skeletonN;
+    m_snapOnTarget = snapOnTarget;
+    m_target = target;
+
+    return true;
+}
+
+
+bool DIFF_PAIR_PLACER::rhWalkOnly( const VECTOR2I& aP )
+{
+    bool walked = false;
+
+    if( !routeAndWalk( aP, false, walked ) )
+        return false;
+
+    m_fitOk = walked;
 
     return m_fitOk;
 }
@@ -403,14 +809,16 @@ bool DIFF_PAIR_PLACER::rhShoveOnly( const VECTOR2I& aP )
 {
     m_currentNode = m_shove->CurrentNode();
 
-    bool ok = routeHead( aP );
+    bool walked = false;
+    bool ok = routeAndWalk( aP, true, walked );
 
     m_fitOk  = false;
 
     if( !ok )
         return false;
 
-    if( !tryWalkDp( m_currentNode, m_currentTrace, true ) )
+
+    if( !walked )
         return false;
 
     LINE pLine( m_currentTrace.PLine() );
@@ -434,6 +842,7 @@ bool DIFF_PAIR_PLACER::rhShoveOnly( const VECTOR2I& aP )
     
     SHOVE::SHOVE_STATUS status = m_shove->Run();
 
+
     m_currentNode = m_shove->CurrentNode();
 
     if( status == SHOVE::SH_OK )
@@ -449,8 +858,10 @@ bool DIFF_PAIR_PLACER::rhShoveOnly( const VECTOR2I& aP )
         // Update m_currentTrace with the shoved shapes so FixRoute() commits correct geometry
         m_currentTrace.SetShape( pLine.CLine(), nLine.CLine() );
 
-        if( !m_currentNode->CheckColliding( &pLine ) &&
-            !m_currentNode->CheckColliding( &nLine ) )
+        COLLISION_SEARCH_OPTIONS opts;
+
+        if( !LineCollidesWithArcs( m_currentNode, pLine, opts ) &&
+            !LineCollidesWithArcs( m_currentNode, nLine, opts ) )
         {
             m_fitOk = true;
         }
@@ -773,6 +1184,8 @@ bool DIFF_PAIR_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_hasFixedAnything = false;
     m_currentTraceOk = false;
     m_currentTrace = DIFF_PAIR();
+    m_skeletonP.Clear();
+    m_skeletonN.Clear();
     m_currentTrace.SetNets( m_netP, m_netN );
     m_lastFixNode = nullptr;
 
@@ -873,6 +1286,7 @@ bool DIFF_PAIR_PLACER::routeHead( const VECTOR2I& aP )
     DP_DIMENSIONS dims2( m_sizes.DiffPairWidth(), m_sizes.DiffPairGap(), viaGap(), m_sizes.ViaDiameter(),
                          minClearance.value() );
     gwsEntry.SetDimensions( dims2 );
+    gwsEntry.SetContinuationLead( continuationLead() );
     gwsEntry.BuildFromPrimitivePair( *m_prevPair, m_startDiagonal );
 
     if( m_prevPair )
@@ -898,6 +1312,7 @@ bool DIFF_PAIR_PLACER::routeHead( const VECTOR2I& aP )
                                       minClearance.value() );
 
             gwsTarget.SetDimensions( dimsTarget );
+            gwsTarget.SetContinuationLead( continuationLead() );
             gwsTarget.BuildFromPrimitivePair( target, m_startDiagonal );
             m_snapOnTarget = true;
             m_target = target;
@@ -978,6 +1393,44 @@ bool DIFF_PAIR_PLACER::routeHead( const VECTOR2I& aP )
     gwsTarget.SetDimensions( dims );
 
     auto fits = gwsEntry.FitGateways( gwsEntry, gwsTarget, m_placingVia );
+
+
+    if( roundedCorners() )
+    {
+        int fewest = keepBestRoundedFits( fits );
+
+        for( int lead : { continuationLead() / 2, continuationLead() / 4, 2 * DP_DEFAULT_GAP_EPSILON } )
+        {
+            if( fewest == 0 )
+                break;
+
+            DP_GATEWAYS shorterEntry( dims2 );
+            shorterEntry.SetContinuationLead( lead );
+            shorterEntry.BuildFromPrimitivePair( *m_prevPair, m_startDiagonal );
+            shorterEntry.SetDimensions( dims );
+
+            auto shorterFits = shorterEntry.FitGateways( shorterEntry, gwsTarget, m_placingVia );
+            int  shorterFewest = keepBestRoundedFits( shorterFits );
+
+            if( !shorterFits.empty() && ( fits.empty() || shorterFewest < fewest ) )
+            {
+                fits = std::move( shorterFits );
+                fewest = shorterFewest;
+            }
+        }
+
+        if( fewest >= DP_PINCHED_GAP_PENALTY )
+        {
+            DP_GATEWAYS plainEntry( dims2 );
+            plainEntry.BuildFromPrimitivePair( *m_prevPair, m_startDiagonal );
+            plainEntry.SetDimensions( dims );
+
+            fits = plainEntry.FitGateways( plainEntry, gwsTarget, m_placingVia );
+        }
+    }
+
+    if( m_avoidPads )
+        dropFitsHittingPads( fits );
 
     const DP_GATEWAYS::FIT_RESULT* bestFits[2] = { nullptr, nullptr };
     const DP_GATEWAYS::FIT_RESULT* bestestFit = nullptr;
@@ -1118,7 +1571,34 @@ bool DIFF_PAIR_PLACER::routeHead( const VECTOR2I& aP )
             m_currentTrace.RemoveVias();
         }
 
+        m_skeletonP = bestestFit->p;
+        m_skeletonN = bestestFit->n;
+
+        if( roundedCorners() )
+        {
+            if( !m_placingVia )
+                RespaceNarrowEnds( m_skeletonP, m_skeletonN, gap(), DP_DEFAULT_GAP_EPSILON );
+
+            if( !m_snapOnTarget && !m_placingVia )
+                trimShortEnd();
+
+            if( Settings().GetCornerMode() == DIRECTION_45::ROUNDED_90 )
+            {
+                SquareDiffPairCorners( m_skeletonP, m_skeletonN, roundingParams( maxInnerRadius() ),
+                                       !m_snapOnTarget && !m_placingVia );
+            }
+
+            m_currentTrace.SetShape( m_skeletonP, m_skeletonN );
+            roundPair( m_currentTrace, maxInnerRadius() );
+        }
+
         return true;
+    }
+
+    if( roundedCorners() )
+    {
+        m_currentTrace.SetShape( m_skeletonP, m_skeletonN );
+        roundPair( m_currentTrace, maxInnerRadius() );
     }
 
     return m_currentTraceOk;
@@ -1159,6 +1639,8 @@ bool DIFF_PAIR_PLACER::Move( const VECTOR2I& aP, ITEM* aEndItem )
             {
                 removeLoops( m_lastNode, m_currentTrace.PLine() );
                 removeLoops( m_lastNode, m_currentTrace.NLine() );
+                removeCoveredStubs( m_lastNode, m_currentTrace.PLine() );
+                removeCoveredStubs( m_lastNode, m_currentTrace.NLine() );
             }
         }
     }
@@ -1257,12 +1739,15 @@ bool DIFF_PAIR_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForce
         return false;
 
     if( m_currentTrace.CP().SegmentCount() > 1 )
-        m_initialDiagonal = !DIRECTION_45( m_currentTrace.CP().CSegment( -2 ) ).IsDiagonal();
+    {
+        int lastFixedSegment = roundedCorners() ? -1 : -2;
+        m_initialDiagonal = !DIRECTION_45( m_currentTrace.CP().CSegment( lastFixedSegment ) ).IsDiagonal();
+    }
 
     TOPOLOGY topo( m_lastNode );
 
     if( !m_snapOnTarget && !m_currentTrace.EndsWithVias() && !aForceFinish &&
-        !Settings().GetFixAllSegments() )
+        !Settings().GetFixAllSegments() && !roundedCorners() )
     {
         SHAPE_LINE_CHAIN newP( m_currentTrace.CP() );
         SHAPE_LINE_CHAIN newN( m_currentTrace.CN() );
@@ -1312,6 +1797,8 @@ bool DIFF_PAIR_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForce
 
     m_currentTrace.Clear();
     m_currentTrace.ClearLinks();
+    m_skeletonP.Clear();
+    m_skeletonN.Clear();
 
     m_placingVia = false;
     m_lastFixNode = nullptr;

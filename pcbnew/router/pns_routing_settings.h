@@ -23,6 +23,8 @@
 #ifndef __PNS_ROUTING_SETTINGS
 #define __PNS_ROUTING_SETTINGS
 
+#include <algorithm>
+
 #include <cstdio>
 
 #include <settings/nested_settings.h>
@@ -164,11 +166,21 @@ public:
     double DiffPairGapCouplingRecognitionThreshold() const { return m_diffPairGapCouplingRecognitionThreshold; }
     double DiffPairWidthToMiterRatio() const { return m_diffPairWidthToMiterRatio; }
 
+    double DiffPairCornerRadiusRatio() const { return m_diffPairCornerRadiusRatio; }
+
+    void SetDiffPairCornerRadiusRatio( double aRatio )
+    {
+        m_diffPairCornerRadiusRatio = std::clamp( aRatio, 0.0, MAX_DIFF_PAIR_CORNER_RADIUS_RATIO );
+    }
+
     void SetKeepDPCouplingWhenDragging( bool aSet ) { m_keepDPCouplingWhenDragging = aSet; }
     bool GetKeepDPCouplingWhenDragging() const { return m_keepDPCouplingWhenDragging; }
 
     int GetSpreadTracksDistance() const { return m_spreadTracksDistance; }
     void SetSpreadTracksDistance( int aDistance ) { m_spreadTracksDistance = aDistance; }
+
+    static constexpr double DEFAULT_DIFF_PAIR_CORNER_RADIUS_RATIO = 3.0;
+    static constexpr double MAX_DIFF_PAIR_CORNER_RADIUS_RATIO = 100.0;
 
 private:
     bool m_shoveVias;
@@ -202,6 +214,7 @@ private:
     double m_diffPairGapCouplingRecognitionThreshold;
     double m_walkaroundHugLengthThreshold;
     double m_diffPairWidthToMiterRatio;
+    double m_diffPairCornerRadiusRatio;
 
     TIME_LIMIT m_shoveTimeLimit;
     TIME_LIMIT m_walkaroundTimeLimit;

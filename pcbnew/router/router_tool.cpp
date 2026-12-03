@@ -359,6 +359,20 @@ static const TOOL_ACTION ACT_SwitchCornerModeArc90( TOOL_ACTION_ARGS()
         .FriendlyName( _( "Track Corner Mode Arc 90" ) )
         .Tooltip( _( "Switch to arc 90° corner when routing tracks." ) ) );
 
+static const TOOL_ACTION ACT_IncreaseDiffPairRadius( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.IncreaseDiffPairRadius" )
+        .Scope( AS_CONTEXT )
+        .DefaultHotkey( '.' )
+        .FriendlyName( _( "Increase Differential Pair Corner Radius" ) )
+        .Tooltip( _( "Increase the maximum radius of rounded differential pair corners." ) ) );
+
+static const TOOL_ACTION ACT_DecreaseDiffPairRadius( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.DecreaseDiffPairRadius" )
+        .Scope( AS_CONTEXT )
+        .DefaultHotkey( ',' )
+        .FriendlyName( _( "Decrease Differential Pair Corner Radius" ) )
+        .Tooltip( _( "Decrease the maximum radius of rounded differential pair corners." ) ) );
+
 #undef _
 #define _(s) wxGetTranslation((s))
 
@@ -730,6 +744,9 @@ bool ROUTER_TOOL::Init()
     submenuCornerMode->AddCheckItem( ACT_SwitchCornerModeArc45, SELECTION_CONDITIONS::ShowAlways );
     submenuCornerMode->AddCheckItem( ACT_SwitchCornerMode90, SELECTION_CONDITIONS::ShowAlways );
     submenuCornerMode->AddCheckItem( ACT_SwitchCornerModeArc90, SELECTION_CONDITIONS::ShowAlways );
+    submenuCornerMode->AddSeparator( 1 );
+    submenuCornerMode->AddItem( ACT_IncreaseDiffPairRadius, SELECTION_CONDITIONS::ShowAlways );
+    submenuCornerMode->AddItem( ACT_DecreaseDiffPairRadius, SELECTION_CONDITIONS::ShowAlways );
 
     menu.AddMenu( submenuCornerMode );
 
@@ -771,6 +788,22 @@ bool ROUTER_TOOL::Init()
     mgr->SetConditions( ACT_SpreadTracksSetDistance, spreading );
     mgr->SetConditions( ACT_IncreaseSpreadingDistance, spreading );
     mgr->SetConditions( ACT_DecreaseSpreadingDistance, spreading );
+
+    auto routingDiffPairCond =
+        [this]( const SELECTION& )
+        {
+            const DIRECTION_45::CORNER_MODE corner = m_router->Settings().GetCornerMode();
+
+            return m_router->RoutingInProgress() && m_router->Mode() == PNS::PNS_MODE_ROUTE_DIFF_PAIR
+                   && ( corner == DIRECTION_45::CORNER_MODE::ROUNDED_45
+                        || corner == DIRECTION_45::CORNER_MODE::ROUNDED_90 );
+        };
+
+    const ACTION_CONDITIONS diffPairRadius =
+            ACTION_CONDITIONS().Enable( routingDiffPairCond ).HotkeyEnable( routingDiffPairCond );
+
+    mgr->SetConditions( ACT_IncreaseDiffPairRadius, diffPairRadius );
+    mgr->SetConditions( ACT_DecreaseDiffPairRadius, diffPairRadius );
 
     auto diffPairCond =
         [this]( const SELECTION& )
@@ -1040,6 +1073,29 @@ int ROUTER_TOOL::handlePnSCornerModeChange( const TOOL_EVENT& aEvent )
         updateEndItem( aEvent );
         m_router->Move( m_endSnapPoint, m_endItem );        // refresh
     }
+
+    return 0;
+}
+
+
+int ROUTER_TOOL::handleDiffPairRadiusChange( const TOOL_EVENT& aEvent )
+{
+    PNS::ROUTING_SETTINGS&          settings = m_router->Settings();
+    const DIRECTION_45::CORNER_MODE corner = settings.GetCornerMode();
+
+    if( !m_router->RoutingInProgress() || m_router->Mode() != PNS::PNS_MODE_ROUTE_DIFF_PAIR
+        || ( corner != DIRECTION_45::CORNER_MODE::ROUNDED_45 && corner != DIRECTION_45::CORNER_MODE::ROUNDED_90 ) )
+    {
+        return 0;
+    }
+
+    const double step = aEvent.IsAction( &ACT_IncreaseDiffPairRadius ) ? 1.0 : -1.0;
+
+    settings.SetDiffPairCornerRadiusRatio( settings.DiffPairCornerRadiusRatio() + step );
+
+    UpdateMessagePanel();
+    updateEndItem( aEvent );
+    m_router->Move( m_endSnapPoint, m_endItem );
 
     return 0;
 }
@@ -3952,6 +4008,15 @@ void ROUTER_TOOL::UpdateMessagePanel()
                                 wxString::Format( _( "(from %s)" ),
                                                   sizes.GetDiffPairGapSource() ) );
 
+            if( m_router->Settings().GetCornerMode() == DIRECTION_45::CORNER_MODE::ROUNDED_45
+                || m_router->Settings().GetCornerMode() == DIRECTION_45::CORNER_MODE::ROUNDED_90 )
+            {
+                const int spacing = sizes.DiffPairWidth() + sizes.DiffPairGap();
+                const int radius = KiROUND( m_router->Settings().DiffPairCornerRadiusRatio() * spacing );
+
+                items.emplace_back( _( "Max Inner Radius" ), FORMAT_VALUE( radius ) );
+            }
+
             const PNS::ITEM_SET& traces = m_router->Placer()->Traces();
             wxASSERT( traces.Count() == 2 );
 
@@ -4061,4 +4126,6 @@ void ROUTER_TOOL::setTransitions()
     Go( &ROUTER_TOOL::handlePnSCornerModeChange, ACT_SwitchCornerMode90.MakeEvent() );
     Go( &ROUTER_TOOL::handlePnSCornerModeChange, ACT_SwitchCornerModeArc45.MakeEvent() );
     Go( &ROUTER_TOOL::handlePnSCornerModeChange, ACT_SwitchCornerModeArc90.MakeEvent() );
+    Go( &ROUTER_TOOL::handleDiffPairRadiusChange, ACT_IncreaseDiffPairRadius.MakeEvent() );
+    Go( &ROUTER_TOOL::handleDiffPairRadiusChange, ACT_DecreaseDiffPairRadius.MakeEvent() );
 }

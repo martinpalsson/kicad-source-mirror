@@ -174,6 +174,7 @@ set( QA_PCBNEW_SRCS
     test_multichannel.cpp
     test_pns_tuning_path_through_pad.cpp
     test_pns_diff_pair_tuning_width.cpp
+    test_pns_diff_pair_rounding.cpp
     test_pns_via_layer_span.cpp
     test_variant.cpp
     test_text_variable_resolution.cpp
@@ -241,6 +242,7 @@ set( QA_PCBNEW_SRCS
     drc/test_drc_tuner_agreement.cpp
     drc/test_drc_length_item_order.cpp
     drc/test_drc_skew_arc.cpp
+    drc/test_drc_diff_pair_arc_coupling.cpp
     drc/test_drc_linewidth.cpp
     drc/test_drc_unconnected_items_exclusion_loss.cpp
     drc/test_drc_via_dangling.cpp
